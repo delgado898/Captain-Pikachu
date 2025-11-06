@@ -1,0 +1,945 @@
+import discord
+from discord.ext import commands, tasks
+import gspread
+from google.oauth2.service_account import Credentials
+from datetime import datetime, timedelta
+import pytz
+import asyncio
+import os
+import json
+
+# Payment monitoring module
+try:
+    from payment_checker import set_bot_instance, trigger_manual_payment_check
+    PAYMENT_CHECKER_AVAILABLE = True
+except ImportError:
+    PAYMENT_CHECKER_AVAILABLE = False
+    print("⚠️  Payment checker module not available")
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
+SHEET_NAME = os.getenv("SHEET_NAME", "KCPokemon")
+TAB_NAME = os.getenv("TAB_NAME", "MasterTabs")
+LEGEND_TAB_NAME = os.getenv("LEGEND_TAB_NAME", "Legend")
+GAMES_TAB_NAME = os.getenv("GAMES_TAB_NAME", "AllData ByPlayer")
+QUEUE_TAB_NAME = os.getenv("QUEUE_TAB_NAME", "QueueData")
+SNG_CHANNEL_NAME = os.getenv("SNG_CHANNEL_NAME", "sng-queue")
+MTT_CHANNEL_NAME = os.getenv("MTT_CHANNEL_NAME", "mtt-queue")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+
+# Track queue messages for pinning
+queue_messages = {"SNG": None, "MTT": None}
+
+eastern = pytz.timezone("US/Eastern")
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="/", intents=intents)
+
+def get_yesterdays_date():
+    return (datetime.now(eastern) - timedelta(days=1)).strftime("%-m/%-d/%Y")
+
+def get_last_7_days():
+    return [(datetime.now(eastern) - timedelta(days=i)).strftime("%-m/%-d/%Y") for i in range(1, 8)]
+
+def get_google_client():
+    if not GOOGLE_CREDENTIALS_JSON:
+        raise ValueError("GOOGLE_CREDENTIALS_JSON environment variable is not set")
+    
+    creds_dict = json.loads(GOOGLE_CREDENTIALS_JSON)
+    creds = Credentials.from_service_account_info(
+        creds_dict,
+        scopes=[
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive"
+        ]
+    )
+    return gspread.authorize(creds)
+
+def get_sheet():
+    client = get_google_client()
+    sheet = client.open(SHEET_NAME).worksheet(TAB_NAME)
+    return sheet
+
+# === Queue Management Helper Functions ===
+def get_queue_sheet(tab_name):
+    """Get a specific worksheet from the sheet"""
+    client = get_google_client()
+    return client.open(SHEET_NAME).worksheet(tab_name)
+
+def get_legend():
+    """Get Legend tab mapping Discord ID to ClubGG Name"""
+    sheet = get_queue_sheet(LEGEND_TAB_NAME)
+    data = sheet.get_all_records()
+    
+    # Debug: Print first record to see available keys
+    if data and len(data) > 0:
+        print(f"[Queue Debug] Legend tab headers: {list(data[0].keys())}")
+    
+    legend_map = {}
+    for row in data:
+        if row.get('Discord ID'):
+            legend_map[str(row['Discord ID'])] = row.get('ClubGG Name', '')
+    
+    return legend_map
+
+def get_queue(queue_type):
+    """Get all records for a specific queue type (SNG or MTT)"""
+    sheet = get_queue_sheet(QUEUE_TAB_NAME)
+    data = sheet.get_all_records()
+    return [row for row in data if str(row.get('QueueType', '')).upper() == queue_type.upper()]
+
+def get_all_queues():
+    """Get all queue records"""
+    sheet = get_queue_sheet(QUEUE_TAB_NAME)
+    return sheet.get_all_records()
+
+def save_queue(all_queues):
+    """Save all queue records back to sheet"""
+    sheet = get_queue_sheet(QUEUE_TAB_NAME)
+    sheet.clear()
+    sheet.append_row(["QueueType", "Position", "PlayerName", "Item", "Value"])
+    rows = []
+    for q in all_queues:
+        rows.append([
+            q.get('QueueType', ''),
+            q.get('Position', ''),
+            q.get('PlayerName', ''),
+            q.get('Item', ''),
+            q.get('Value', '')
+        ])
+    if rows:
+        sheet.append_rows(rows)
+
+def add_to_queue(queue_type, player_name, item, value):
+    """Add a player to a queue. Returns True if successful, False if already in queue."""
+    all_queues = get_all_queues()
+    queue = [q for q in all_queues if str(q.get('QueueType', '')).upper() == queue_type.upper()]
+    
+    # Check if player already in this queue
+    if any(str(q.get('PlayerName', '')).lower() == player_name.lower() for q in queue):
+        return False
+    
+    position = len(queue) + 1
+    all_queues.append({
+        "QueueType": queue_type,
+        "Position": position,
+        "PlayerName": player_name,
+        "Item": item,
+        "Value": value
+    })
+    save_queue(all_queues)
+    return True
+
+def remove_from_queue(queue_type, player_name):
+    """Remove a player from a queue. Returns True if removed, False if not found."""
+    all_queues = get_all_queues()
+    new_queues = [
+        q for q in all_queues 
+        if not (str(q.get('QueueType', '')).upper() == queue_type.upper() and 
+                str(q.get('PlayerName', '')).lower() == player_name.lower())
+    ]
+    
+    # Renumber positions for each queue type
+    for qt in ["SNG", "MTT"]:
+        i = 1
+        for q in new_queues:
+            if str(q.get('QueueType', '')).upper() == qt:
+                q['Position'] = i
+                i += 1
+    
+    save_queue(new_queues)
+    return len(all_queues) != len(new_queues)
+
+def remove_item_from_queue(queue_type, item_name):
+    """Remove all entries with a specific item from queue. Returns True if any removed."""
+    all_queues = get_all_queues()
+    new_queues = [
+        q for q in all_queues
+        if not (str(q.get('QueueType', '')).upper() == queue_type.upper() and 
+                str(q.get('Item', '')).lower() == item_name.lower())
+    ]
+    
+    # Renumber positions for each queue type
+    for qt in ["SNG", "MTT"]:
+        i = 1
+        for q in new_queues:
+            if str(q.get('QueueType', '')).upper() == qt:
+                q['Position'] = i
+                i += 1
+    
+    save_queue(new_queues)
+    return len(all_queues) != len(new_queues)
+
+def format_queue(queue_type):
+    """Format queue data for Discord display"""
+    queue = get_queue(queue_type)
+    now = datetime.now(eastern).strftime("%b %d, %Y — %I:%M %p EST")
+    
+    if not queue:
+        return f"🎯 **{queue_type.upper()} Queue**\n_No players currently in queue._\n\n🕒 *Last updated: {now}*"
+    
+    formatted = [
+        f"{q.get('Position', '?')}️⃣  **{q.get('PlayerName', 'Unknown')}** — {q.get('Item', 'N/A')} ({q.get('Value', 'N/A')})"
+        for q in queue
+    ]
+    return f"🎯 **{queue_type.upper()} Queue:**\n" + "\n".join(formatted) + f"\n\n🕒 *Last updated: {now}*"
+
+async def update_queue_message(queue_type):
+    """Update the pinned queue message in the appropriate channel"""
+    await asyncio.sleep(1)
+    
+    if not bot.guilds:
+        print(f"⚠️ Bot not connected to any guilds yet.")
+        return
+    
+    guild = bot.guilds[0]
+    channel_name = SNG_CHANNEL_NAME if queue_type.upper() == "SNG" else MTT_CHANNEL_NAME
+    channel = discord.utils.get(guild.text_channels, name=channel_name)
+    
+    if not channel:
+        print(f"⚠️ Channel '{channel_name}' not found.")
+        return
+    
+    message_content = format_queue(queue_type)
+    
+    # Try to update existing message
+    msg_id = queue_messages.get(queue_type)
+    if msg_id:
+        try:
+            msg = await channel.fetch_message(msg_id)
+            await msg.edit(content=message_content)
+            return
+        except discord.NotFound:
+            queue_messages[queue_type] = None
+    
+    # Create new message and try to pin it
+    msg = await channel.send(message_content)
+    
+    try:
+        await msg.pin()
+        queue_messages[queue_type] = msg.id
+        
+        # Unpin other messages
+        pinned = await channel.pins()
+        for m in pinned:
+            if m.id != msg.id:
+                await m.unpin()
+    except discord.errors.Forbidden:
+        # Bot doesn't have permission to pin, just leave message unpinned
+        print(f"⚠️  Bot lacks permission to pin messages in #{channel.name}. Grant 'Manage Messages' permission to enable pinned queue updates.")
+    except Exception as e:
+        print(f"⚠️  Error pinning queue message: {e}")
+
+def format_balance_message(player_name: str, inverted_balance: str) -> str:
+    """
+    Format balance message with conditional reminder based on balance sign.
+    If negative (user owes): add payment reminder
+    If positive (user is owed): no reminder
+    """
+    # Check if balance is negative (contains a minus sign)
+    is_negative = "-" in inverted_balance
+    
+    if is_negative:
+        return f"💰 {player_name}, as of this morning, your tab is {inverted_balance}.\nDon't forget to send your 💰 soon — thanks!"
+    else:
+        return f"💰 {player_name}, as of this morning, your tab is {inverted_balance}."
+
+def invert_balance(balance_str: str) -> str:
+    """
+    Inverts the sign of a balance value while preserving original formatting.
+    Positive balances display with a "+" sign.
+    Examples:
+      "$50.00" -> "-$50.00"
+      "-$50.00" -> "+$50.00"
+      "$1,000" -> "-$1,000"
+      "50" -> "-50"
+    """
+    if not balance_str or not balance_str.strip():
+        return balance_str
+    
+    balance_str = balance_str.strip()
+    
+    # Check if it has a $ sign
+    has_dollar = "$" in balance_str
+    has_comma = "," in balance_str
+    
+    # Detect if it has decimal places in original
+    has_decimal = "." in balance_str
+    
+    # Extract decimal places count if present
+    decimal_places = 0
+    if has_decimal:
+        decimal_part = balance_str.split(".")[-1]
+        # Remove any non-digit chars from the end
+        decimal_digits = ""
+        for char in decimal_part:
+            if char.isdigit():
+                decimal_digits += char
+            else:
+                break
+        decimal_places = len(decimal_digits)
+    
+    # Remove $ and , to parse the number
+    num_str = balance_str.replace("$", "").replace(",", "").strip()
+    
+    try:
+        # Parse as float
+        value = float(num_str)
+        
+        # Handle zero specially to avoid -0.00
+        if value == 0:
+            return balance_str
+        
+        # Invert
+        inverted = -value
+        
+        # Format back
+        if has_dollar:
+            # Format with appropriate decimal places and comma
+            if has_decimal:
+                if has_comma:
+                    formatted = f"{abs(inverted):,.{decimal_places}f}"
+                else:
+                    formatted = f"{abs(inverted):.{decimal_places}f}"
+            else:
+                if has_comma:
+                    formatted = f"{int(abs(inverted)):,}"
+                else:
+                    formatted = str(int(abs(inverted)))
+            
+            return f"+${formatted}" if inverted >= 0 else f"-${formatted}"
+        else:
+            # Non-dollar format - preserve integer vs decimal
+            if has_decimal:
+                return f"+{inverted:.{decimal_places}f}" if inverted >= 0 else f"{inverted:.{decimal_places}f}"
+            else:
+                return f"+{int(inverted)}" if inverted >= 0 else str(int(inverted))
+    except ValueError:
+        # If parsing fails, return original
+        return balance_str
+
+def is_balance_zero(balance_str: str) -> bool:
+    """
+    Check if a balance value is zero ($0.00, $0, 0, 0.00, etc.)
+    Returns True if balance is zero, False otherwise.
+    """
+    if not balance_str or not balance_str.strip():
+        return False
+    
+    # Remove $ and , to parse the number
+    num_str = balance_str.strip().replace("$", "").replace(",", "").strip()
+    
+    try:
+        value = float(num_str)
+        return value == 0
+    except ValueError:
+        return False
+
+async def send_balances():
+    sheet = get_sheet()
+    data = sheet.get_all_values()[1:]
+    for row in data:
+        try:
+            discord_id = int(row[0])
+            player_name = row[3]
+            balance = row[4]
+            
+            # Skip sending DM if balance is $0.00
+            if is_balance_zero(balance):
+                print(f"⏭️  Skipping {player_name} (balance is $0.00)")
+                continue
+            
+            inverted_balance = invert_balance(balance)
+            user = await bot.fetch_user(discord_id)
+            if user:
+                message = format_balance_message(player_name, inverted_balance)
+                await user.send(message)
+                await asyncio.sleep(1)
+        except Exception as e:
+            print(f"Error sending to row: {row} -> {e}")
+
+@bot.command()
+async def balance(ctx):
+    sheet = get_sheet()
+    data = sheet.get_all_values()[1:]
+    user_id = str(ctx.author.id)
+    for row in data:
+        if row[0] == user_id:
+            player_name = row[3]
+            balance = row[4]
+            
+            # Skip sending message if balance is $0.00
+            if is_balance_zero(balance):
+                await ctx.reply(f"💰 {player_name}, your balance is $0.00")
+                return
+            
+            inverted_balance = invert_balance(balance)
+            message = format_balance_message(player_name, inverted_balance)
+            await ctx.reply(message)
+            return
+    await ctx.reply("❌ Could not find your record in the sheet.")
+
+@bot.command()
+async def sendnow(ctx):
+    if ctx.author.id != OWNER_ID:
+        await ctx.reply("🚫 You are not authorized to use this command.")
+        return
+    await ctx.reply("📤 Sending balances now...")
+    await send_balances()
+    await ctx.reply("✅ All balances sent!")
+
+@bot.command()
+async def history(ctx):
+    try:
+        gc = get_google_client()
+        
+        # Use Legend tab to map Discord ID to ClubGG name (Column A = Discord ID, Column B = ClubGG Name)
+        sheet_legend = gc.open(SHEET_NAME).worksheet(LEGEND_TAB_NAME)
+        legend_data = sheet_legend.get_all_values()[1:]
+        discord_to_name = {str(row[0]): row[1] for row in legend_data if len(row) > 1}
+        
+        discord_id = str(ctx.author.id)
+        
+        if discord_id not in discord_to_name:
+            await ctx.send(f"❌ No player found for your Discord ID. Check the Legend tab.")
+            return
+        
+        player_name = discord_to_name[discord_id]
+        
+        # Get data from AllData ByPlayer tab (Column C = Player Name, Column B = Date, Column D = Data, Column E = Game Value)
+        sheet_games = gc.open(SHEET_NAME).worksheet(GAMES_TAB_NAME)
+        games_data = sheet_games.get_all_values()[1:]
+        
+        ydate = get_yesterdays_date()
+        
+        # Find rows where Column C matches player name and Column B matches yesterday's date
+        matching_rows = [(row[3], row[4]) for row in games_data if len(row) > 4 and row[2] == player_name and str(row[1]) == ydate]
+        
+        if matching_rows:
+            result_data = "\n".join([f"{data} - ${game_value}" for data, game_value in matching_rows])
+            total = sum(float(game_value) if game_value else 0 for _, game_value in matching_rows)
+            await ctx.send(f"📊 **{player_name}** - History ({ydate}):\n{result_data}\n\n**Total: ${total:.2f}**")
+        else:
+            await ctx.send(f"📊 **{player_name}** - No history found for {ydate}")
+    except Exception as e:
+        print(f"Error in history command: {e}")
+        await ctx.send(f"❌ Error retrieving history data: {str(e)}")
+
+@bot.command()
+async def weekhistory(ctx):
+    try:
+        gc = get_google_client()
+        
+        # Use Legend tab to map Discord ID to ClubGG name (Column A = Discord ID, Column B = ClubGG Name)
+        sheet_legend = gc.open(SHEET_NAME).worksheet(LEGEND_TAB_NAME)
+        legend_data = sheet_legend.get_all_values()[1:]
+        discord_to_name = {str(row[0]): row[1] for row in legend_data if len(row) > 1}
+        
+        discord_id = str(ctx.author.id)
+        
+        if discord_id not in discord_to_name:
+            await ctx.send(f"❌ No player found for your Discord ID. Check the Legend tab.")
+            return
+        
+        player_name = discord_to_name[discord_id]
+        
+        # Get data from AllData ByPlayer tab (Column C = Player Name, Column B = Date, Column D = Data, Column E = Game Value)
+        sheet_games = gc.open(SHEET_NAME).worksheet(GAMES_TAB_NAME)
+        games_data = sheet_games.get_all_values()[1:]
+        
+        last_7_days = get_last_7_days()
+        print(f"DEBUG weekhistory: Looking for dates: {last_7_days}")
+        print(f"DEBUG weekhistory: Player name: {player_name}")
+        
+        # Find rows where Column C matches player name and Column B matches any of the last 7 days
+        matching_rows = [(row[1], row[3], row[4]) for row in games_data if len(row) > 4 and row[2] == player_name and str(row[1]) in last_7_days]
+        print(f"DEBUG weekhistory: Found {len(matching_rows)} matching rows")
+        
+        if matching_rows:
+            result_data = "\n".join([f"{date}: {data} - ${game_value}" for date, data, game_value in matching_rows])
+            total = sum(float(game_value) if game_value else 0 for _, _, game_value in matching_rows)
+            await ctx.send(f"📊 **{player_name}** - Week History (Last 7 Days):\n{result_data}\n\n**Total: ${total:.2f}**")
+        else:
+            await ctx.send(f"📊 **{player_name}** - No history found for the last 7 days")
+    except Exception as e:
+        print(f"Error in weekhistory command: {e}")
+        import traceback
+        traceback.print_exc()
+        await ctx.send(f"❌ Error retrieving week history data: {str(e)}")
+
+@bot.command()
+async def leaderboard(ctx):
+    """
+    Shows your leaderboard rank + top 10 in a styled embed.
+    Legend tab: Column A = Discord ID, Column B = ClubGG Name
+    Leaderboard tab: A = Rank | B = ClubGG Name | C = Points
+    """
+    try:
+        gc = get_google_client()
+        
+        # --- Load Legend Tab ---
+        sheet_legend = gc.open(SHEET_NAME).worksheet(LEGEND_TAB_NAME)
+        legend_data = sheet_legend.get_all_values()[1:]  # skip header
+        
+        # Map Discord ID → Player ID
+        discord_to_playerid = {
+            str(row[0]).strip(): str(row[1]).strip()
+            for row in legend_data
+            if len(row) >= 2 and row[0] and row[1]
+        }
+        
+        discord_id = str(ctx.author.id)
+        if discord_id not in discord_to_playerid:
+            await ctx.reply("❌ You're not found in the Legend tab.")
+            return
+        
+        player_id = discord_to_playerid[discord_id]
+        
+        # --- Load Leaderboard Tab ---
+        sheet_lb = gc.open(SHEET_NAME).worksheet("Leaderboard")
+        lb_data = sheet_lb.get_all_values()[1:]  # skip header
+        
+        # Expected columns: Rank | Player ID | Points
+        rank, points, player_name = None, None, None
+        for row in lb_data:
+            if len(row) >= 3 and str(row[1]).strip() == player_id:
+                rank = row[0].strip()
+                points = row[2].strip()
+                player_name = row[1].strip()  # Use Player ID from column B as name
+                break
+        
+        if not rank:
+            await ctx.reply(f"❌ Could not find your record (Player ID: {player_id}) in the Leaderboard tab.")
+            return
+        
+        # --- Build Top 10 Leaderboard ---
+        top_rows = []
+        for row in lb_data[:10]:
+            if len(row) >= 3 and row[0] and row[1] and row[2]:
+                r = row[0].strip()
+                pid = row[1].strip()
+                pts = row[2].strip()
+                pname = pid  # Use Player ID from column B as name
+                medal = "🥇" if r == "1" else "🥈" if r == "2" else "🥉" if r == "3" else f"#{r}"
+                top_rows.append(f"{medal} **{pname}** — {pts} pts")
+        
+        leaderboard_text = "\n".join(top_rows) if top_rows else "No leaderboard data available yet."
+        
+        # --- Create Embed ---
+        embed = discord.Embed(
+            title="🏆 Leaderboard Standings",
+            description=f"Here's how everyone stacks up this month!",
+            color=discord.Color.gold()
+        )
+        
+        embed.add_field(
+            name="👤 Your Stats",
+            value=f"**Name:** {player_name}\n📈 **Rank:** #{rank}\n💯 **Points:** {points}",
+            inline=False
+        )
+        
+        embed.add_field(
+            name="🏅 Top 10 Players",
+            value=leaderboard_text,
+            inline=False
+        )
+        
+        embed.set_footer(text="Updated live from Google Sheets")
+        embed.timestamp = discord.utils.utcnow()
+        
+        await ctx.reply(embed=embed)
+    
+    except Exception as e:
+        print(f"Error in /leaderboard command: {e}")
+        import traceback
+        traceback.print_exc()
+        await ctx.reply(f"❌ Error retrieving leaderboard data: {str(e)}")
+
+@bot.command()
+async def winner(ctx):
+    """
+    Shows all games won by the user.
+    Legend tab: Column A = Discord ID, Column B = ClubGG Name
+    HostTracker tab: Column B = Game #, Column C = Game Name, Column D = Date, Column H = Winner (ClubGG Name)
+    """
+    try:
+        gc = get_google_client()
+        
+        # --- Load Legend Tab ---
+        sheet_legend = gc.open(SHEET_NAME).worksheet(LEGEND_TAB_NAME)
+        legend_data = sheet_legend.get_all_values()[1:]  # skip header
+        
+        # Map Discord ID → Player ID
+        discord_to_playerid = {
+            str(row[0]).strip(): str(row[1]).strip()
+            for row in legend_data
+            if len(row) >= 2 and row[0] and row[1]
+        }
+        
+        discord_id = str(ctx.author.id)
+        if discord_id not in discord_to_playerid:
+            await ctx.reply("❌ Could not find your Player ID in the Legend tab.")
+            return
+        
+        player_id = discord_to_playerid[discord_id]
+        
+        # --- Load HostTracker Tab ---
+        sheet_host = gc.open(SHEET_NAME).worksheet("HostTracker")
+        host_data = sheet_host.get_all_values()[1:]  # skip header
+        
+        # Expected Columns:
+        # A = Host (Player ID) | B = Game # | C = Game Name | D = Date | G = Checkmark | H = Winner (Player ID)
+        wins = []
+        for row in host_data:
+            # Only include if Column G has a checkmark and winner matches player ID
+            if len(row) >= 8 and str(row[7]).strip().lower() == player_id.lower():
+                checkmark = row[6].strip() if len(row) > 6 else ""
+                if checkmark:  # Only include if Column G has a checkmark
+                    host = row[0].strip() if len(row) > 0 else "Unknown"
+                    game_num = row[1].strip() if len(row) > 1 else "N/A"
+                    game_name = row[2].strip() if len(row) > 2 else "N/A"
+                    game_date = row[3].strip() if len(row) > 3 else "N/A"
+                    wins.append((host, game_num, game_name, game_date))
+        
+        if not wins:
+            await ctx.reply(f"📭 **{player_id}**, no recorded game wins found in the HostTracker tab.")
+            return
+        
+        # Sort by date (most recent first)
+        from datetime import datetime as dt
+        def parse_date(win_tuple):
+            try:
+                date_str = win_tuple[3]
+                return dt.strptime(date_str, "%m/%d/%Y")
+            except:
+                return dt.min
+        
+        wins.sort(key=parse_date, reverse=True)
+        
+        # --- Build Embed ---
+        embed = discord.Embed(
+            title="🎯 Games Won",
+            description=f"Showing most recent wins for **{player_id}**",
+            color=discord.Color.green()
+        )
+        
+        # Show last 5 games (most recent)
+        total_wins = len(wins)
+        display_wins = wins[:5]
+        
+        win_lines = "\n".join(
+            [f"🎲 **{game_name}** (#{game_num}) — *{game_date}*\n   Host: {host}" for host, game_num, game_name, game_date in display_wins]
+        )
+        
+        # Add field with proper limit handling
+        if total_wins > 5:
+            embed.add_field(
+                name="Last 5 Games Won",
+                value=win_lines,
+                inline=False
+            )
+            embed.set_footer(text=f"{total_wins} total wins recorded")
+        else:
+            embed.add_field(
+                name="Games Won",
+                value=win_lines,
+                inline=False
+            )
+            embed.set_footer(text=f"{total_wins} total wins recorded")
+        
+        embed.timestamp = discord.utils.utcnow()
+        
+        await ctx.reply(embed=embed)
+    
+    except Exception as e:
+        print(f"Error in /winner command: {e}")
+        import traceback
+        traceback.print_exc()
+        await ctx.reply("❌ Error retrieving game win data.")
+
+@bot.command()
+async def payment(ctx):
+    """
+    Manually check for new payment notifications from email.
+    Owner-only command.
+    """
+    if ctx.author.id != OWNER_ID:
+        await ctx.reply("🚫 You are not authorized to use this command.")
+        return
+    
+    if not PAYMENT_CHECKER_AVAILABLE:
+        await ctx.reply("❌ Payment checker module is not available.")
+        return
+    
+    await ctx.reply("🔍 Checking for new payments...")
+    
+    try:
+        new_payments, total_checked = await trigger_manual_payment_check(bot)
+        
+        if new_payments > 0:
+            await ctx.reply(f"✅ Found {new_payments} new payment(s) out of {total_checked} email(s) checked!")
+        else:
+            await ctx.reply(f"📭 No new payments found. Checked {total_checked} email(s).")
+    except ValueError as e:
+        await ctx.reply(f"❌ Configuration error: {str(e)}")
+    except Exception as e:
+        print(f"Error in /payment command: {e}")
+        import traceback
+        traceback.print_exc()
+        await ctx.reply("❌ Error checking for payments.")
+
+@bot.command()
+async def host(ctx):
+    """
+    Shows all games hosted by the user (with winner info).
+    Legend tab: Column A = Discord ID, Column B = ClubGG Name
+    HostTracker tab: A = Host (ClubGG Name) | B = Game # | C = Game Name | D = Date | H = Winner (ClubGG Name)
+    """
+    try:
+        gc = get_google_client()
+        
+        # --- Load Legend Tab ---
+        sheet_legend = gc.open(SHEET_NAME).worksheet(LEGEND_TAB_NAME)
+        legend_data = sheet_legend.get_all_values()[1:]  # skip header
+        
+        # Map Discord ID → Player ID
+        discord_to_playerid = {
+            str(row[0]).strip(): str(row[1]).strip()
+            for row in legend_data
+            if len(row) >= 2 and row[0] and row[1]
+        }
+        
+        discord_id = str(ctx.author.id)
+        if discord_id not in discord_to_playerid:
+            await ctx.reply("❌ Could not find your Player ID in the Legend tab.")
+            return
+        
+        player_id = discord_to_playerid[discord_id]
+        
+        # --- Load HostTracker Tab ---
+        sheet_host = gc.open(SHEET_NAME).worksheet("HostTracker")
+        host_data = sheet_host.get_all_values()[1:]  # skip header
+        
+        # Expected Columns:
+        # A = Host (Player ID) | B = Game # | C = Game Name | D = Date | G = Checkmark | H = Winner (Player ID)
+        hosted_games = []
+        for row in host_data:
+            # Only include if Column G has a checkmark and host matches player ID
+            if len(row) >= 8 and str(row[0]).strip().lower() == player_id.lower():
+                checkmark = row[6].strip() if len(row) > 6 else ""
+                if checkmark:  # Only include if Column G has a checkmark
+                    game_num = row[1].strip() if len(row) > 1 else "N/A"
+                    game_name = row[2].strip() if len(row) > 2 else "N/A"
+                    game_date = row[3].strip() if len(row) > 3 else "N/A"
+                    winner = row[7].strip() if len(row) > 7 and row[7] else "Unknown"
+                    hosted_games.append((game_num, game_name, game_date, winner))
+        
+        if not hosted_games:
+            await ctx.reply(f"📭 **{player_id}**, no hosted games found in the HostTracker tab.")
+            return
+        
+        # Sort by date (most recent first)
+        from datetime import datetime as dt
+        def parse_date(game_tuple):
+            try:
+                date_str = game_tuple[2]
+                return dt.strptime(date_str, "%m/%d/%Y")
+            except:
+                return dt.min
+        
+        hosted_games.sort(key=parse_date, reverse=True)
+        
+        # --- Build Embed ---
+        embed = discord.Embed(
+            title="🎮 Games Hosted",
+            description=f"Showing most recent hosted games for **{player_id}**",
+            color=discord.Color.blue()
+        )
+        
+        # Show last 5 games (most recent)
+        total_games = len(hosted_games)
+        display_games = hosted_games[:5]
+        
+        # Build display lines
+        host_lines = "\n".join(
+            [
+                f"🧩 **{game_name}** (#{game_num}) — *{game_date}*\n🏆 Winner: **{winner}**"
+                for game_num, game_name, game_date, winner in display_games
+            ]
+        )
+        
+        # Add field with proper limit handling
+        if total_games > 5:
+            embed.add_field(
+                name="Last 5 Games Hosted",
+                value=host_lines,
+                inline=False
+            )
+            embed.set_footer(text=f"{total_games} total hosted games recorded")
+        else:
+            embed.add_field(
+                name="Games Hosted",
+                value=host_lines,
+                inline=False
+            )
+            embed.set_footer(text=f"{total_games} total hosted games recorded")
+        
+        embed.timestamp = discord.utils.utcnow()
+        
+        await ctx.reply(embed=embed)
+    
+    except Exception as e:
+        print(f"Error in /host command: {e}")
+        import traceback
+        traceback.print_exc()
+        await ctx.reply("❌ Error retrieving hosted game data.")
+
+# === Queue Commands ===
+@bot.command()
+async def join_sng(ctx, item: str, value: str):
+    """Join the SNG queue with an item and value"""
+    legend = get_legend()
+    discord_id = str(ctx.author.id)
+    
+    if discord_id not in legend:
+        await ctx.send("❌ You are not registered in the Legend tab.")
+        return
+    
+    player_name = legend[discord_id]
+    
+    if add_to_queue("SNG", player_name, item, value):
+        await ctx.send(f"✅ {player_name} joined the SNG queue with item '{item}' valued at {value}!")
+    else:
+        await ctx.send("⚠️ You are already in the SNG queue.")
+    
+    await update_queue_message("SNG")
+
+@bot.command()
+async def leave_sng(ctx):
+    """Leave the SNG queue"""
+    legend = get_legend()
+    discord_id = str(ctx.author.id)
+    
+    if discord_id not in legend:
+        await ctx.send("❌ You are not registered in the Legend tab.")
+        return
+    
+    player_name = legend[discord_id]
+    
+    if remove_from_queue("SNG", player_name):
+        await ctx.send("✅ You left the SNG queue.")
+    else:
+        await ctx.send("⚠️ You are not currently in the SNG queue.")
+    
+    await update_queue_message("SNG")
+
+@bot.command()
+async def queue_sng(ctx):
+    """View the current SNG queue"""
+    await ctx.send(format_queue("SNG"))
+
+@bot.command()
+async def join_mtt(ctx, item: str, value: str):
+    """Join the MTT queue with an item and value"""
+    legend = get_legend()
+    discord_id = str(ctx.author.id)
+    
+    if discord_id not in legend:
+        await ctx.send("❌ You are not registered in the Legend tab.")
+        return
+    
+    player_name = legend[discord_id]
+    
+    if add_to_queue("MTT", player_name, item, value):
+        await ctx.send(f"✅ {player_name} joined the MTT queue with item '{item}' valued at {value}!")
+    else:
+        await ctx.send("⚠️ You are already in the MTT queue.")
+    
+    await update_queue_message("MTT")
+
+@bot.command()
+async def leave_mtt(ctx):
+    """Leave the MTT queue"""
+    legend = get_legend()
+    discord_id = str(ctx.author.id)
+    
+    if discord_id not in legend:
+        await ctx.send("❌ You are not registered in the Legend tab.")
+        return
+    
+    player_name = legend[discord_id]
+    
+    if remove_from_queue("MTT", player_name):
+        await ctx.send("✅ You left the MTT queue.")
+    else:
+        await ctx.send("⚠️ You are not currently in the MTT queue.")
+    
+    await update_queue_message("MTT")
+
+@bot.command()
+async def queue_mtt(ctx):
+    """View the current MTT queue"""
+    await ctx.send(format_queue("MTT"))
+
+# === Admin Queue Commands ===
+@bot.command()
+@commands.has_permissions(manage_messages=True)
+async def remove_item_sng(ctx, item: str):
+    """Remove all entries with the specified item from the SNG queue (Admin only)"""
+    if remove_item_from_queue("SNG", item):
+        await ctx.send(f"✅ All entries with item '{item}' have been removed from the SNG queue.")
+    else:
+        await ctx.send(f"⚠️ No entries found for item '{item}' in the SNG queue.")
+    
+    await update_queue_message("SNG")
+
+@bot.command()
+@commands.has_permissions(manage_messages=True)
+async def remove_item_mtt(ctx, item: str):
+    """Remove all entries with the specified item from the MTT queue (Admin only)"""
+    if remove_item_from_queue("MTT", item):
+        await ctx.send(f"✅ All entries with item '{item}' have been removed from the MTT queue.")
+    else:
+        await ctx.send(f"⚠️ No entries found for item '{item}' in the MTT queue.")
+    
+    await update_queue_message("MTT")
+
+@tasks.loop(minutes=1)
+async def daily_check():
+    now = datetime.now(eastern)
+    if now.hour == 9 and now.minute == 0:
+        print("⏰ Sending daily balances at 9AM EST...")
+        await send_balances()
+        await asyncio.sleep(60)
+
+@bot.event
+async def on_ready():
+    print(f"🤖 Logged in as {bot.user}")
+    daily_check.start()
+    
+    # Set bot instance for payment checker if available
+    if PAYMENT_CHECKER_AVAILABLE:
+        set_bot_instance(bot)
+    
+    # Check if queue channels exist (but don't update them on startup)
+    sng_channel = discord.utils.get(bot.get_all_channels(), name=SNG_CHANNEL_NAME)
+    mtt_channel = discord.utils.get(bot.get_all_channels(), name=MTT_CHANNEL_NAME)
+    
+    if sng_channel and mtt_channel:
+        print(f"✅ Queue channels found: #{SNG_CHANNEL_NAME} and #{MTT_CHANNEL_NAME}")
+    else:
+        print(f"ℹ️  Queue channels not ready yet. Create #sng-queue and #mtt-queue channels to enable queue features.")
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        print("❌ Error: DISCORD_TOKEN environment variable is not set")
+        exit(1)
+    if not GOOGLE_CREDENTIALS_JSON:
+        print("❌ Error: GOOGLE_CREDENTIALS_JSON environment variable is not set")
+        exit(1)
+    if OWNER_ID == 0:
+        print("❌ Error: OWNER_ID environment variable is not set")
+        exit(1)
+    
+    bot.run(DISCORD_TOKEN)
